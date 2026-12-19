@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-moe-hooks.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -2129,6 +2130,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
+    // phone-llm MoE hooks: the expert matmuls read pool tensors, indexed by pool slots
+    ggml_tensor * mm_ids = selected_experts;
+    if (const llama_moe_hooks * hooks = llama_get_moe_hooks(); hooks && hooks->residency && hooks->pool) {
+        GGML_ASSERT(!gate_up_exps && !up_exps_s && !gate_exps_s && !down_exps_s && "moe hooks: unsupported expert layout");
+        mm_ids = hooks->residency(hooks->user, ctx0, selected_experts, cur, il);
+        cb(mm_ids, "ffn_moe_slots", il);
+        if (ggml_tensor * t = hooks->pool(hooks->user, il, "up", up_exps)) {
+            up_exps = t;
+        }
+        if (gate_exps) {
+            if (ggml_tensor * t = hooks->pool(hooks->user, il, "gate", gate_exps)) {
+                gate_exps = t;
+            }
+        }
+        if (ggml_tensor * t = hooks->pool(hooks->user, il, "down", down_exps)) {
+            down_exps = t;
+        }
+    }
+
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
@@ -2196,7 +2216,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, mm_ids, up_exps_s); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2209,7 +2229,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, mm_ids, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2310,7 +2330,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    experts = build_lora_mm_id(down_exps, cur, mm_ids, down_exps_s); // [n_embd, n_expert_used, n_tokens]
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);

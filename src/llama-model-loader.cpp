@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-moe-hooks.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -1339,7 +1340,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    // phone-llm: tensors served by the MoE hooks (streamed experts) are never read
+    const llama_moe_hooks * moe_hooks = llama_get_moe_hooks();
+    const bool moe_lazy = moe_hooks && moe_hooks->lazy && moe_hooks->lazy(moe_hooks->user, tn.str().c_str());
+    if ((flags & TENSOR_READ_LAZY) || moe_lazy) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
