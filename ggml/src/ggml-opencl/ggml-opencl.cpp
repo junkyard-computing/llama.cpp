@@ -87,6 +87,7 @@ static fastdiv_vals init_fastdiv_values(uint64_t d_64) {
 enum GPU_FAMILY {
     ADRENO,
     INTEL,
+    MALI,
     UNKNOWN,
 };
 
@@ -796,6 +797,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx, ggml_cl_ve
 
     if (backend_ctx->adreno_use_large_buffer) {
         compile_opts += " -qcom-enable-large-buffer ";
+    }
+
+    // For Mali GPUs: define INTEL_GPU so kernel preprocessor guards
+    // select Intel-compatible constants (N_DST, N_SIMDGROUP, N_SIMDWIDTH).
+    // Mali lacks both cl_intel_required_subgroup_size and cl_qcom_reqd_sub_group_size
+    // extensions, so kernels cannot auto-detect GPU type.
+    // Also define the subgroup size attributes as empty since Mali doesn't support them.
+    if (backend_ctx->gpu_family == GPU_FAMILY::MALI) {
+        compile_opts += " -DINTEL_GPU=1"
+                        " -DREQD_SUBGROUP_SIZE_16="
+                        " -DREQD_SUBGROUP_SIZE_32=";
     }
 
     GGML_LOG_INFO("ggml_opencl: loading OpenCL kernels");
@@ -3019,6 +3031,9 @@ static ggml_backend_opencl_context * ggml_cl2_init(ggml_backend_dev_t dev) {
         backend_ctx->adreno_wave_size = 64;
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         backend_ctx->gpu_family = GPU_FAMILY::INTEL;
+    } else if (strstr(dev_ctx->device_name.c_str(), "Mali")) {
+        backend_ctx->gpu_family = GPU_FAMILY::MALI;
+        GGML_LOG_INFO("ggml_opencl: Mali GPU detected: %s\n", dev_ctx->device_name.c_str());
     } else {
         GGML_LOG_ERROR("Unsupported GPU: %s\n", dev_ctx->device_name.c_str());
         backend_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
@@ -6431,6 +6446,8 @@ static void ggml_cl_set_rows(ggml_backend_t backend, const ggml_tensor * src0, c
         nth0 = 32;
     } else if (backend_ctx->gpu_family == ADRENO) {
         nth0 = 64;
+    } else if (backend_ctx->gpu_family == MALI) {
+        nth0 = 16;
     }
 
     int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
@@ -7754,6 +7771,8 @@ static void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, c
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -7841,6 +7860,8 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -7921,6 +7942,7 @@ static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm
     size_t sgs;
     if (backend_ctx->gpu_family == ADRENO) sgs = 64;
     else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else if (backend_ctx->gpu_family == MALI) sgs = 16;
     else GGML_ASSERT(false && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_norm_mul_add;
@@ -8053,6 +8075,8 @@ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0,
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -8098,6 +8122,8 @@ static void ggml_cl_l2_norm(ggml_backend_t backend, const ggml_tensor * src0, co
         sgs = 64;
     } else if (backend_ctx->gpu_family == INTEL) {
         sgs = 32;
+    } else if (backend_ctx->gpu_family == MALI) {
+        sgs = 16;
     } else {
         GGML_ASSERT(false && "Unsupported GPU");
     }
@@ -10999,6 +11025,11 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                     nth1 = 1;
 
                     kernel = backend_ctx->kernel_mul_mat_q4_0_f32_1d_8x_flat;
+                } else if (backend_ctx->gpu_family == MALI) {
+                    nth0 = 16;
+                    nth1 = 1;
+
+                    kernel = backend_ctx->kernel_mul_mat_q4_0_f32_1d_16x_flat;
                 } else {
                     GGML_ASSERT(false && "TODO: Unknown GPU");
                 }
@@ -11028,8 +11059,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             size_t global_work_size[] = {(size_t)(ne01 + 7)/8*nth0, (size_t)ne11*nth1, (size_t)ne12*ne13};
             size_t local_work_size[] = {(size_t)nth0, (size_t)nth1, 1};
 
-            if (backend_ctx->gpu_family == INTEL) {
-                // Set global size for Intel. It uses 16x output values.
+            if (backend_ctx->gpu_family == INTEL || backend_ctx->gpu_family == MALI) {
+                // Set global size for Intel/Mali. They use 16x output values.
                 global_work_size[0] = (size_t)(ne01 + 15)/16*nth0;
                 global_work_size[1] = (size_t)ne11*nth1;
                 global_work_size[2] = (size_t)ne12*ne13;
@@ -11056,6 +11087,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth1 = 1;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 1;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 32;
                 nth1 = 1;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
@@ -11093,6 +11127,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth1 = 1;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 1;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 32;
                 nth1 = 1;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
@@ -11156,6 +11193,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat;
                 ndst =8;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 1;
+
+                kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat;
+                ndst = 8;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11192,6 +11235,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32_v;
                 ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 1;
+
+                kernel = backend_ctx->kernel_mul_mat_q4_0_f32;
+                ndst = 4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11223,6 +11272,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 64;
                 nth1 = 1;
                 ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 1;
+                ndst = 4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11252,6 +11305,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = 4;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 1;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -11293,6 +11350,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 64;
                 nth1 = 2;
                 ndst = nth1*4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 2;
+                ndst = nth1*4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11328,6 +11389,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = nth1*4;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 2;
+                ndst = nth1*4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
             } else {
@@ -11370,6 +11435,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 64;
                 nth1 = 2;
                 ndst = 16;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 1;
+                ndst = 4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11404,6 +11473,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = 4;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 1;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -11445,6 +11518,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 64;
                 nth1 = 2;
                 ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 2;
+                ndst = 4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11475,6 +11552,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = 1;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 2;
+                ndst = 1;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
                 nth1 = 2;
                 ndst = 1;
             } else {
@@ -11515,6 +11596,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = nth1*2;
 
                 q = extra0_mxfp4->q_img;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
+                nth1 = 2;
+                ndst = nth1*2;
+
+                q = extra0_mxfp4->q;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11546,6 +11633,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = nth1*2;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 nth0 = 64;
+                nth1 = 2;
+                ndst = nth1*2;
+            } else if (backend_ctx->gpu_family == MALI) {
+                nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*2;
             } else {
@@ -11704,6 +11795,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 64;
                 nsg  = 1;
                 ndst = 8;
+            } else if (backend_ctx->gpu_family == MALI) {
+                sgs  = 16;
+                nsg  = 1;
+                ndst = 8;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11748,6 +11843,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 64;
                 nsg  = 2;
                 ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                sgs  = 16;
+                nsg  = 2;
+                ndst = 4;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11782,6 +11881,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 ndst = 4;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 sgs  = 64;
+                nsg  = 2;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == MALI) {
+                sgs  = 16;
                 nsg  = 2;
                 ndst = 4;
             } else {
@@ -11928,6 +12031,12 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 ndst = 4;
 
                 q = extra0_mxfp4->q_img;
+            } else if (backend_ctx->gpu_family == MALI) {
+                sgs  = 16;
+                nsg  = 2;
+                ndst = 2;
+
+                q = extra0_mxfp4->q;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
@@ -11965,6 +12074,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 ndst = 2;
             } else if (backend_ctx->gpu_family == ADRENO) {
                 sgs  = 64;
+                nsg  = 2;
+                ndst = 2;
+            } else if (backend_ctx->gpu_family == MALI) {
+                sgs  = 16;
                 nsg  = 2;
                 ndst = 2;
             } else {
@@ -12427,6 +12540,8 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
     }
     else if (backend_ctx->gpu_family == ADRENO) {
         nth = 64;
+    } else if (backend_ctx->gpu_family == MALI) {
+        nth = MIN(16, ne00);
     } else {
         GGML_ASSERT(false && "TODO: Unknown GPU");
     }
