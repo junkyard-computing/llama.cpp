@@ -2262,6 +2262,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return result;
     };
 
+    // phone-llm experiment: override medium warptiles, "BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP".
+    auto override_warptile = [](const char * env, std::vector<uint32_t> & wt) {
+        const char * v = getenv(env);
+        if (!v) {
+            return;
+        }
+        std::vector<uint32_t> parsed;
+        for (const char * p = v; *p;) {
+            parsed.push_back((uint32_t) strtoul(p, (char **) &p, 10));
+            if (*p == ',') {
+                p++;
+            }
+        }
+        if (parsed.size() == wt.size()) {
+            wt = parsed;
+            std::cerr << "ggml_vulkan: " << env << " override applied" << std::endl;
+        } else {
+            std::cerr << "ggml_vulkan: " << env << " needs " << wt.size() << " values" << std::endl;
+        }
+    };
+    override_warptile("GGML_VK_M_WARPTILE", m_warptile);
+    override_warptile("GGML_VK_M_WARPTILE", m_warptile_id);
+    override_warptile("GGML_VK_M_WARPTILE_MMQ", m_warptile_mmq);
+    override_warptile("GGML_VK_M_WARPTILE_MMQ", m_warptile_mmqid);
+
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
     std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
 
@@ -4797,10 +4822,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                 break;
             case VK_VENDOR_ID_QUALCOMM:
                 device->mul_mat_l[i] = false;
-                device->mul_mat_m[i] = true;
+                // phone-llm experiment: GGML_VK_DISABLE_MM_M=1 keeps only small tiles.
+                device->mul_mat_m[i] = getenv("GGML_VK_DISABLE_MM_M") == nullptr;
                 device->mul_mat_s[i] = !device->coopmat_support;
                 device->mul_mat_id_l[i] = false;
-                device->mul_mat_id_m[i] = true;
+                device->mul_mat_id_m[i] = getenv("GGML_VK_DISABLE_MM_M") == nullptr;
                 device->mul_mat_id_s[i] = !device->coopmat_support;
                 break;
 #endif
