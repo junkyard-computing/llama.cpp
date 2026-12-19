@@ -7875,6 +7875,7 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
     }
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
+    nth = MIN(nth, (int)(sgs * sgs)); // the local buffer has sgs slots: at most sgs subgroups
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};
