@@ -584,7 +584,9 @@ llama_context::llama_context(
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            // frontier-model: honour no_host here too. panvk's host buffer type is slow for CPU compute: 235B decode
+            // with a Vulkan device present took 77 s instead of 50 s with every op on the CPU
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty() && !model.no_host()) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
@@ -2792,7 +2794,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         auto * buft = ggml_backend_cpu_buffer_type();
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
         auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+        auto * output_dev_host_buft = output_dev && !model.no_host() ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
         if (output_dev_host_buft) {
             buft = output_dev_host_buft;
         }
@@ -3353,6 +3355,31 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
+        // frontier-model FM_ESTORE_SPLIT: run the concat of the GPU and CPU expert outputs on the GPU, so the CPU
+        // expert chain forms a split with no GPU inputs and runs while the GPU chain computes
+        if (strcmp(name, "ffn_moe_down_cat") == 0) {
+            for (const auto & backend : backends) {
+                if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    ggml_backend_supports_op(backend.get(), cur)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    break;
+                }
+            }
+        }
+        // and keep the router (logits, probabilities, top-k, weights) and the CPU chain's expert ids on the CPU: left alone, the scheduler
+        // moves the top-k to the GPU, adding a CPU->GPU->CPU round trip to every layer
+        static const bool fm_split = getenv("FM_ESTORE_SPLIT") != nullptr;
+        if (fm_split && (strncmp(name, "ffn_moe_logits", 14) == 0 || strncmp(name, "ffn_moe_probs", 13) == 0 ||
+                         strcmp(name, "ffn_moe_topk") == 0 || strncmp(name, "ffn_moe_weights", 15) == 0 ||
+                         strcmp(name, "ffn_moe_ids_cpu") == 0)) {
+            for (const auto & backend : backends) {
+                if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    break;
+                }
+            }
+        }
+
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
