@@ -751,6 +751,7 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+    bool     no_host() const { return params.no_host; }   // frontier-model: CPU buffers stay plain host memory
     llama_split_mode split_mode() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;

@@ -1339,7 +1339,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    // frontier-model estore: with FM_ESTORE_PACK the routed experts stream from the expert pack, so
+    // the model's own *_exps tensors are never read; mark them lazy so their ranges are not prefetched
+    const bool fm_estore_exps = getenv("FM_ESTORE_PACK") && tn.str().find("_exps") != std::string::npos;
+    if ((flags & TENSOR_READ_LAZY) || fm_estore_exps) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }

@@ -1,5 +1,9 @@
 #include "llama-graph.h"
 
+#ifdef LLAMA_FM_ESTORE
+#include "llama-estore.h"
+#endif
+
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-batch.h"
@@ -16,6 +20,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -23,6 +28,155 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <vector>
+
+// FM_CACHE_ROUTE=<gamma>: cache-aware expert routing. Before top-k, the selection score of every expert
+// already in the expert cache is multiplied by (1 + gamma), so a cached expert displaces an uncached one
+// whose router probability is less than (1 + gamma) times its own. The expert weights still come from the
+// unbiased probabilities. With the expert store (FM_ESTORE_PACK) the cache is the store itself: resident
+// and in-flight experts, including prefetches. Otherwise, or with FM_CACHE_ROUTE_SLOTS=n, it is simulated
+// per layer (n slots, default 9: an LRU over the layer's own history, as estore's LAYER policy keeps it),
+// walking the batch's tokens in order, so a batched evaluation sees the cache state that token-by-token
+// decode would. gamma 0 only counts misses.
+// FM_CACHE_SKIP=<tau> (with FM_CACHE_ROUTE): a chosen expert that is not cached and holds less than tau of the
+// chosen experts' router mass is replaced by the best cached expert not already chosen, and that stand-in's
+// weight is zeroed before normalisation: the token runs on the remaining experts and the flash read is skipped.
+struct fm_cache_route_layer {
+    std::vector<int> lru;   // resident experts, least recent first
+    std::vector<char> zero; // [n_tokens, n_expert] of the current batch: stand-ins whose weight is zeroed
+    long tokens = 0, misses = 0, swaps = 0, skips = 0;
+    double mass_top = 0, mass_kept = 0;   // router mass of the plain top-k vs of the chosen experts
+};
+
+static struct fm_cache_route_state {
+    float gamma = -1.0f;
+    float skip  = -1.0f;
+    int   slots = 9;
+    bool  live  = false;   // ask the expert store
+#ifdef LLAMA_FM_ESTORE
+    llama_estore * es = nullptr;
+#endif
+    std::vector<fm_cache_route_layer> layers;
+    ~fm_cache_route_state() {
+        long t = 0, m = 0, s = 0, sk = 0;
+        double top = 0, kept = 0;
+        for (const auto & l : layers) {
+            t = std::max(t, l.tokens); m += l.misses; s += l.swaps; sk += l.skips; top += l.mass_top; kept += l.mass_kept;
+        }
+        if (t > 0) {
+            fprintf(stderr, "fm-cache-route: gamma %.3f, skip %.3f, %d slots: %ld tokens, %.1f misses/token, %.2f swaps/token, "
+                    "%.2f skips/token, router mass kept %.4f\n", gamma, skip, live ? -1 : slots, t, (double) m / t,
+                    (double) s / t, (double) sk / t, top > 0 ? kept / top : 1.0);
+        }
+    }
+} fm_cache_route;
+
+static float fm_cache_route_gamma() {
+    static const float g = [] {
+        const char * e = getenv("FM_CACHE_ROUTE");
+        if (e && getenv("FM_CACHE_ROUTE_SLOTS")) {
+            fm_cache_route.slots = std::max(1, atoi(getenv("FM_CACHE_ROUTE_SLOTS")));
+        }
+        fm_cache_route.gamma = e ? (float) atof(e) : -1.0f;
+        fm_cache_route.skip  = e && getenv("FM_CACHE_SKIP") ? (float) atof(getenv("FM_CACHE_SKIP")) : -1.0f;
+#ifdef LLAMA_FM_ESTORE
+        if (e && !getenv("FM_CACHE_ROUTE_SLOTS") && getenv("FM_ESTORE_PACK")) {
+            fm_cache_route.live = true;
+        }
+#endif
+        return fm_cache_route.gamma;
+    }();
+    return g;
+}
+
+// map_custom1 op: dst = src scores with cached experts boosted; userdata = (layer index, n_expert_used)
+static void fm_cache_route_op(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * ud) {
+    if (ith != 0) {
+        return;   // one pass in token order: each token sees the cache its predecessors left
+    }
+    (void) nth;
+    const int il = (int) (intptr_t) ud >> 8, k = (int) (intptr_t) ud & 0xff;
+    auto & L = fm_cache_route.layers[il];
+    const int n_expert = (int) src->ne[0];
+    const float boost = 1.0f + fm_cache_route.gamma;
+    std::vector<int> ord(n_expert), plain(n_expert);
+    std::vector<float> score(n_expert);
+    std::vector<char> cached(n_expert);
+    const bool skip = fm_cache_route.skip > 0.0f;
+    if (skip) {
+        L.zero.assign((size_t) src->ne[1] * n_expert, 0);
+    }
+    for (int64_t t = 0; t < src->ne[1]; ++t) {
+        const float * p = (const float *) ((const char *) src->data + t * src->nb[1]);
+        float * o = (float *) ((char *) dst->data + t * dst->nb[1]);
+        std::fill(cached.begin(), cached.end(), 0);
+#ifdef LLAMA_FM_ESTORE
+        if (fm_cache_route.live) {
+            for (int e = 0; e < n_expert; ++e) cached[e] = llama_estore_resident(fm_cache_route.es, il, e);
+        } else
+#endif
+        for (int e : L.lru) cached[e] = 1;
+        for (int e = 0; e < n_expert; ++e) {
+            score[e] = cached[e] ? p[e] * boost : p[e];
+            o[e] = score[e];
+            ord[e] = plain[e] = e;
+        }
+        std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) { return score[a] > score[b]; });
+        std::partial_sort(plain.begin(), plain.begin() + k, plain.end(), [&](int a, int b) { return p[a] > p[b]; });
+        if (skip) {
+            float mass = 0.0f;
+            for (int i = 0; i < k; ++i) mass += p[ord[i]];
+            // ord[k..) is unsorted: the stand-in is the best-scoring cached expert outside the chosen k
+            for (int i = k - 1; i >= 0; --i) {
+                const int e = ord[i];
+                if (cached[e] || p[e] >= fm_cache_route.skip * mass) continue;
+                int r = -1;
+                for (int j = k; j < n_expert; ++j) {
+                    if (cached[ord[j]] && (r < 0 || score[ord[j]] > score[ord[r]])) r = j;
+                }
+                if (r < 0) break;
+                std::swap(ord[i], ord[r]);
+                L.zero[(size_t) t * n_expert + ord[i]] = 1;
+                L.skips++;
+            }
+            // make the plain top-k over o[] pick exactly the chosen set, in score order
+            for (int i = 0; i < k; ++i) o[ord[i]] = 10.0f + score[ord[i]];
+        }
+        for (int i = 0; i < k; ++i) {
+            L.mass_top  += p[plain[i]];
+            if (!skip || !L.zero[(size_t) t * n_expert + ord[i]]) L.mass_kept += p[ord[i]];
+            const int e = ord[i];
+            if (std::find(plain.begin(), plain.begin() + k, e) == plain.begin() + k) L.swaps++;
+            if (!cached[e]) L.misses++;
+            if (fm_cache_route.live) continue;   // the store does its own bookkeeping
+            auto it = std::find(L.lru.begin(), L.lru.end(), e);
+            if (it != L.lru.end()) L.lru.erase(it);
+            L.lru.push_back(e);
+        }
+        while ((int) L.lru.size() > std::max(fm_cache_route.slots, k)) {
+            L.lru.erase(L.lru.begin());
+        }
+        L.tokens++;
+    }
+}
+
+// map_custom2 op (FM_CACHE_SKIP): dst = expert weights [1, n_used, n_tokens] with the stand-ins zeroed;
+// b = the selected experts [n_used, n_tokens]; userdata = layer index
+static void fm_cache_skip_op(ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * ids, int ith, int nth, void * ud) {
+    if (ith != 0) {
+        return;
+    }
+    (void) nth;
+    const auto & L = fm_cache_route.layers[(int) (intptr_t) ud];
+    const int64_t n_expert = L.zero.size() / std::max<int64_t>(1, w->ne[2]);
+    for (int64_t t = 0; t < w->ne[2]; ++t) {
+        for (int64_t i = 0; i < w->ne[1]; ++i) {
+            const float v = *(const float *) ((const char *) w->data + i * w->nb[1] + t * w->nb[2]);
+            const int e = *(const int32_t *) ((const char *) ids->data + i * ids->nb[0] + t * ids->nb[1]);
+            *(float *) ((char *) dst->data + i * dst->nb[1] + t * dst->nb[2]) = L.zero[t * n_expert + e] ? 0.0f : v;
+        }
+    }
+}
 
 // dedup helpers
 
@@ -2087,6 +2241,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
+    if (fm_cache_route_gamma() >= 0.0f && hparams.n_expert_groups <= 1 && selected_experts_in == nullptr && n_tokens > 0) {
+        if ((int) fm_cache_route.layers.size() < (int) hparams.n_layer()) {
+            fm_cache_route.layers.resize(hparams.n_layer());
+#ifdef LLAMA_FM_ESTORE
+            fm_cache_route.es = llama_estore_get(hparams.n_layer());
+            fm_cache_route.live = fm_cache_route.live && fm_cache_route.es;
+#endif
+        }
+        selection_probs = ggml_map_custom1(ctx0, ggml_cont(ctx0, selection_probs), fm_cache_route_op, 1,
+                                           (void *) (intptr_t) ((il << 8) | (int) n_expert_used));
+        cb(selection_probs, "ffn_moe_probs_cache_route", il);
+    }
+
     // select top n_group_used expert groups
     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
     if (hparams.n_expert_groups > 1 && n_tokens > 0) {
@@ -2129,8 +2296,43 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
+    // ids used by the expert matmuls: the experts themselves, or their slots in
+    // the flash-streaming pools (frontier-model estore)
+    ggml_tensor * mm_ids = selected_experts;
+    int split_k = 0;                                    // FM_ESTORE_SPLIT: experts per token on the GPU
+    ggml_tensor * up_g = nullptr, * gate_g = nullptr, * down_g = nullptr;
+#ifdef LLAMA_FM_ESTORE
+    if (llama_estore * es = llama_estore_get(hparams.n_layer())) {
+        GGML_ASSERT(!gate_up_exps && !up_exps_s && !gate_exps_s && !down_exps_s && "estore: unsupported expert layout");
+        mm_ids = llama_estore_residency(es, ctx0, selected_experts, cur, il);
+        cb(mm_ids, "ffn_moe_slots", il);
+        up_exps   = llama_estore_pool(es, il, "up", up_exps);
+        gate_exps = gate_exps ? llama_estore_pool(es, il, "gate", gate_exps) : nullptr;
+        down_exps = llama_estore_pool(es, il, "down", down_exps);
+        split_k = std::min<int>(llama_estore_split_gpu(es), (int) n_expert_used);
+        // only split batches of at least FM_ESTORE_SPLIT_MIN_TOKENS (default 32): at decode the per-layer CPU<->GPU
+        // handoff (~2 ms x 94 layers on the Fold) costs more than the GPU saves; prompts gain ~24%
+        static const int64_t split_min = getenv("FM_ESTORE_SPLIT_MIN_TOKENS") ? atoll(getenv("FM_ESTORE_SPLIT_MIN_TOKENS")) : 32;
+        if (n_tokens < split_min) {
+            split_k = 0;
+        }
+        if (split_k > 0) {
+            GGML_ASSERT(gate_exps && type_op == LLM_FFN_SILU && !weight_before_ffn && !up_exps_b && !gate_exps_b &&
+                        !down_exps_b && (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
+                        "FM_ESTORE_SPLIT: only the plain SwiGLU expert FFN is supported");
+            up_g   = llama_estore_pool(es, il, "up", up_exps, true);
+            gate_g = llama_estore_pool(es, il, "gate", gate_exps, true);
+            down_g = llama_estore_pool(es, il, "down", down_exps, true);
+        }
+    }
+#endif
+
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
+    if (fm_cache_route_gamma() >= 0.0f && fm_cache_route.skip > 0.0f && hparams.n_expert_groups <= 1 && selected_experts_in == nullptr && n_tokens > 0) {
+        weights = ggml_map_custom2(ctx0, weights, selected_experts, fm_cache_skip_op, 1, (void *) (intptr_t) il);
+        cb(weights, "ffn_moe_weights_skip", il);
+    }
 
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
@@ -2172,8 +2374,49 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
-    ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
+
+    if (split_k > 0) {
+        // FM_ESTORE_SPLIT: the first split_k experts of each token run on the GPU (Vulkan views of the estore
+        // pools), the rest on the CPU (CPU views of the same memory). The GPU chain is built first: Vulkan
+        // graph compute returns before the GPU finishes, so with FM_SCHED_OVERLAP the CPU chain runs at the
+        // same time. Everything the GPU chain reads is marked as output so the allocator never hands its
+        // memory to a CPU-chain tensor while the GPU may still be reading it.
+        auto expert_ffn = [&](ggml_tensor * u, ggml_tensor * g, ggml_tensor * d, ggml_tensor * ids) {
+            ggml_tensor * up_  = ggml_mul_mat_id(ctx0, u, cur, ids);
+            ggml_tensor * gate = ggml_mul_mat_id(ctx0, g, cur, ids);
+            return ggml_mul_mat_id(ctx0, d, ggml_swiglu_split(ctx0, gate, up_), ids);
+        };
+        const int64_t n_cpu = (int64_t) n_expert_used - split_k;
+        // the CPU chain's ids are built before the GPU chain and pinned to the CPU (llama-context): built after it,
+        // the scheduler expands the GPU assignment down onto this copy, and the CPU chain then waits for the GPU
+        ggml_tensor * ids_c = nullptr;
+        if (n_cpu > 0) {
+            ids_c = ggml_cont(ctx0, ggml_view_2d(ctx0, mm_ids, n_cpu, n_tokens, mm_ids->nb[1], split_k * ggml_element_size(mm_ids)));
+            cb(ids_c, "ffn_moe_ids_cpu", il);
+            ggml_build_forward_expand(gf, ids_c);
+        }
+        ggml_tensor * ids_g = split_k == (int) n_expert_used ? mm_ids :
+            ggml_cont(ctx0, ggml_view_2d(ctx0, mm_ids, split_k, n_tokens, mm_ids->nb[1], 0));
+        ggml_set_output(ids_g);
+        ggml_set_output(cur);
+        ggml_tensor * e_g = expert_ffn(up_g, gate_g, down_g, ids_g);
+        cb(e_g, "ffn_moe_down_gpu", il);
+        ggml_build_forward_expand(gf, e_g);
+        experts = e_g;
+        if (n_cpu > 0) {
+            ggml_tensor * e_c = expert_ffn(up_exps, gate_exps, down_exps, ids_c);
+            cb(e_c, "ffn_moe_down_cpu", il);
+            experts = ggml_concat(ctx0, e_g, e_c, 1);   // [n_embd, n_expert_used, n_tokens], router order kept
+            // the context pins this to the GPU: a CPU split that consumed e_g would wait for the GPU before it
+            // started, i.e. before the CPU expert chain could run
+            cb(experts, "ffn_moe_down_cat", il);
+        }
+        cb(experts, "ffn_moe_down", il);
+    }
+
+    if (!experts) {
+    ggml_tensor * up = nullptr;
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
@@ -2196,7 +2439,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, mm_ids, up_exps_s); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2209,7 +2452,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, mm_ids, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2310,12 +2553,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    experts = build_lora_mm_id(down_exps, cur, mm_ids, down_exps_s); // [n_embd, n_expert_used, n_tokens]
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);
     }
     cb(experts, "ffn_moe_down", il);
+    } // !experts (not the FM_ESTORE_SPLIT path)
 
     if (down_exps_s) {
         cb(experts, "ffn_moe_down_scaled", il);
