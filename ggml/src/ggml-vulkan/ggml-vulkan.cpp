@@ -5046,6 +5046,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool coopmat2_support = false;
         bool coopmat2_decode_vector_support = false;
         bool pipeline_executable_properties_support = false;
+        bool dma_buf_ext = false;
+        bool memory_fd_ext = false;
         bool internally_sync_support = false;
         device->coopmat_support = false;
         device->integer_dot_product = false;
@@ -5116,6 +5118,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
+                dma_buf_ext = true;
+            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
+                memory_fd_ext = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                 device->shader_64b_indexing = true;
@@ -5498,6 +5504,12 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         if (device->external_memory_host) {
             device_extensions.push_back("VK_EXT_external_memory_host");
+        }
+
+        device->external_memory_dma_buf = dma_buf_ext && memory_fd_ext;
+        if (device->external_memory_dma_buf) {
+            device_extensions.push_back("VK_KHR_external_memory_fd");
+            device_extensions.push_back("VK_EXT_external_memory_dma_buf");
         }
 
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -8845,7 +8857,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
     } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
-               (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
+               (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type)) &&
+               // frontier-model: the q6_K mat-vec pipeline with exactly 5 columns faults the GPU on Mali-G710/panvk
+               // (CS_BUS_FAULT, device lost; 4 and 6-8 columns and other types are fine), so use the tiled matmul
+               !(ctx->device->vendor_id == 0x13B5 && src0->type == GGML_TYPE_Q6_K && dst->ne[1] == 5 &&
+                 !(getenv("GGML_VK_Q6K_N5_WORKAROUND") && atoi(getenv("GGML_VK_Q6K_N5_WORKAROUND")) == 0))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
     } else {
@@ -9459,7 +9475,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    // GGML_VK_MMV_ID_MAX_TOKENS (frontier-model experiment): use the mat-vec id kernel up to this many tokens
+    // (default 8). For MoE at small batches few tokens share an expert, so the tiled kernel wastes its columns.
+    static const int64_t max_tokens = getenv("GGML_VK_MMV_ID_MAX_TOKENS") ? atoll(getenv("GGML_VK_MMV_ID_MAX_TOKENS")) : 8;
+    return ids->ne[1] <= max_tokens && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
@@ -18785,6 +18804,16 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
     ggml_backend_buffer_t ret = ggml_backend_buffer_init(ggml_backend_vk_device_get_buffer_type(dev), ggml_backend_vk_buffer_interface, bufctx, size);
 
     return ret;
+}
+
+ggml_backend_buffer_t ggml_backend_vk_buffer_from_dmabuf(size_t dev_num, int fd, size_t size) {
+    vk_device device = ggml_vk_get_device(dev_num);
+    vk_buffer buf = ggml_vk_buffer_from_dmabuf(device, fd, size);
+    if (!buf) {
+        return nullptr;
+    }
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(device, std::move(buf), device->name);
+    return ggml_backend_buffer_init(ggml_backend_vk_buffer_type(dev_num), ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
 static const struct ggml_backend_device_i ggml_backend_vk_device_i = {

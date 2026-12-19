@@ -22,6 +22,10 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t d
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(void);
 
+// Wrap a dma-buf (fd stays owned by the caller) as a device buffer of device dev_num, zero-copy.
+// Needs VK_EXT_external_memory_dma_buf; returns NULL if the device cannot import it.
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_vk_buffer_from_dmabuf(size_t dev_num, int fd, size_t size);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
 
 #ifdef  __cplusplus
