@@ -1788,19 +1788,34 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t itk = device->coopmat_int_k;
 
         const uint32_t s_warptile_wm = device->subgroup_size == 8 ? 8 : 32;
+        // The small tiles are 32x32 with WN = 32, so each warp must own a 32/warps-row slice: WM = 32 / (BLOCK_SIZE / WARP).
+        // The fixed WM above is wrong on subgroup-16 devices (Mali): 2 warps share one 32x32 warp tile, the second
+        // computes past the tile in shared memory, and WNITER doubles (register spills; ~30x slow MUL_MAT_ID at
+        // batch 16 on a G710). Only subgroup-16 devices without coopmat are changed. Applied only to the MUL_MAT_ID quant tiles
+        // (mmqid*), the ones verified (test-backend-ops 90/90) and measured: on the plain matmul tiles the same change
+        // faulted the GPU (CS_BUS_FAULT) in all-on-GPU Qwen3-30B decode, so those keep upstream's WM.
+        // GGML_VK_SG16_WM_TILES: bitmask of tile families that get the fix (1 s_warptile, 2 mmq, 4 mmq_int, 8 mmq_int_k,
+        // 16 id, 32 mmqid, 64 mmqid_int, 128 mmqid_int_k); default 224 = the mmqid families. GGML_VK_SG16_WM_OLD: none.
+        const auto s_wm = [&](uint32_t block, uint32_t warp, uint32_t family) -> uint32_t {
+            static const bool old_wm = getenv("GGML_VK_SG16_WM_OLD") != nullptr;
+            static const uint32_t mask = getenv("GGML_VK_SG16_WM_TILES") ? (uint32_t) atoi(getenv("GGML_VK_SG16_WM_TILES")) : 224u;
+            if (old_wm || !(mask & family) || device->subgroup_size != 16 || device->coopmat_support || warp == 0) return s_warptile_wm;
+            const uint32_t warps = block / warp;
+            return (warps >= 1 && 32 % warps == 0) ? 32 / warps : s_warptile_wm;
+        };
 
         l_warptile = { 128,             128, 128, 16, mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mm_warp_8 };
         m_warptile = { 128,              64,  64, 16, mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mm_warp_8 };
-        s_warptile = { subgroup_size_32, 32,  32, 16, s_warptile_wm, 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
+        s_warptile = { subgroup_size_32, 32,  32, 16, s_wm(subgroup_size_32, subgroup_size_8, 1), 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
 
         l_warptile_mmq = { 128,             128, 128, 32, mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mm_warp_8 };
         m_warptile_mmq = { 128,              64,  64, 32, mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mm_warp_8 };
-        s_warptile_mmq = { subgroup_size_32, 32,  32, 32, s_warptile_wm, 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
+        s_warptile_mmq = { subgroup_size_32, 32,  32, 32, s_wm(subgroup_size_32, subgroup_size_8, 2), 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
 
         // Integer MMQ has a smaller shared memory profile, but heavier register use
         l_warptile_mmq_int = { 128,             128, 128, 32, mm_warp_8 * 2, 64, 2, 4, 4, 1, mm_warp_8 };
         m_warptile_mmq_int = { 128,              64,  64, 32, mm_warp_8,     32, 2, 2, 2, 1, mm_warp_8 };
-        s_warptile_mmq_int = { subgroup_size_32, 32,  32, 32, s_warptile_wm, 32, 2, 2, 1, 1, subgroup_size_8 };
+        s_warptile_mmq_int = { subgroup_size_32, 32,  32, 32, s_wm(subgroup_size_32, subgroup_size_8, 4), 32, 2, 2, 1, 1, subgroup_size_8 };
 
         const auto cm1_bs = [cm1_sg](uint32_t bm, uint32_t bn) {
             return cm1_sg * (bm / std::min(cm1_sg, bm)) * (bn / 32);
@@ -1821,23 +1836,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // K-quants use even more registers, mitigate by setting WMITER to 1
         l_warptile_mmq_int_k = { 128,               128, 128, 32, mm_warp_8 * 2, 64, 1, 4, 4, 1, mm_warp_8 };
         m_warptile_mmq_int_k = { 128,                64,  64, 32, mm_warp_8,     32, 1, 2, 2, 1, mm_warp_8 };
-        s_warptile_mmq_int_k = { subgroup_size_32,   32,  32, 32, s_warptile_wm, 32, 1, 2, 1, 1, subgroup_size_8 };
+        s_warptile_mmq_int_k = { subgroup_size_32,   32,  32, 32, s_wm(subgroup_size_32, subgroup_size_8, 8), 32, 1, 2, 1, 1, subgroup_size_8 };
 
         l_warptile_id = { 128,                      128, 128, 16, mul_mat_mm_warp_16 * 2, 64, 2, tm_l, tn_l, tk_l, mul_mat_mm_warp_16 };
         m_warptile_id = { 128,                       64,  64, 16, mul_mat_mm_warp_16,     32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_16 };
-        s_warptile_id = { mul_mat_subgroup_size_16,  32,  32, 16, s_warptile_wm,          32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_16 };
+        s_warptile_id = { mul_mat_subgroup_size_16,  32,  32, 16, s_wm(mul_mat_subgroup_size_16, mul_mat_subgroup_size_16, 16),          32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_16 };
 
         l_warptile_mmqid = { 128,                       128, 128, 32, mul_mat_mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mul_mat_mm_warp_8 };
         m_warptile_mmqid = { 128,                        64,  64, 32, mul_mat_mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_8 };
-        s_warptile_mmqid = { mul_mat_subgroup_size_32,   32,  32, 32, s_warptile_wm,         32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_8 };
+        s_warptile_mmqid = { mul_mat_subgroup_size_32,   32,  32, 32, s_wm(mul_mat_subgroup_size_32, mul_mat_subgroup_size_8, 32),         32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_8 };
 
         l_warptile_mmqid_int = { 128,                       128, 128, 32, mul_mat_mm_warp_8 * 2, 64, 2, 4, 4, 1, mul_mat_mm_warp_8 };
         m_warptile_mmqid_int = { 128,                        64,  64, 32, mul_mat_mm_warp_8,     32, 2, 2, 2, 1, mul_mat_mm_warp_8 };
-        s_warptile_mmqid_int = { mul_mat_subgroup_size_32,   32,  32, 32, s_warptile_wm,         32, 2, 2, 1, 1, mul_mat_subgroup_size_8 };
+        s_warptile_mmqid_int = { mul_mat_subgroup_size_32,   32,  32, 32, s_wm(mul_mat_subgroup_size_32, mul_mat_subgroup_size_8, 64),         32, 2, 2, 1, 1, mul_mat_subgroup_size_8 };
 
         l_warptile_mmqid_int_k = { 128,                     128, 128, 32, mul_mat_mm_warp_16 * 2, 64, 1, 4, 4, 1, mul_mat_mm_warp_16 };
         m_warptile_mmqid_int_k = { 128,                      64,  64, 32, mul_mat_mm_warp_16,     32, 1, 2, 2, 1, mul_mat_mm_warp_16 };
-        s_warptile_mmqid_int_k = { mul_mat_subgroup_size_32, 32,  32, 32, s_warptile_wm,          32, 1, 2, 1, 1, mul_mat_subgroup_size_16 };
+        s_warptile_mmqid_int_k = { mul_mat_subgroup_size_32, 32,  32, 32, s_wm(mul_mat_subgroup_size_32, mul_mat_subgroup_size_16, 128),          32, 1, 2, 1, 1, mul_mat_subgroup_size_16 };
 
         // chip specific tuning
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
@@ -4020,6 +4035,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool coopmat2_support = false;
         bool coopmat2_decode_vector_support = false;
         bool pipeline_executable_properties_support = false;
+        bool dma_buf_ext = false;
+        bool memory_fd_ext = false;
         bool internally_sync_support = false;
         device->coopmat_support = false;
         device->integer_dot_product = false;
@@ -4088,6 +4105,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
+                dma_buf_ext = true;
+            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
+                memory_fd_ext = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                 device->shader_64b_indexing = true;
@@ -4438,6 +4459,12 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         if (device->external_memory_host) {
             device_extensions.push_back("VK_EXT_external_memory_host");
+        }
+
+        device->external_memory_dma_buf = dma_buf_ext && memory_fd_ext;
+        if (device->external_memory_dma_buf) {
+            device_extensions.push_back("VK_KHR_external_memory_fd");
+            device_extensions.push_back("VK_EXT_external_memory_dma_buf");
         }
 
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -7255,7 +7282,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
     } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) &&
-               (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
+               (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type)) &&
+               // frontier-model: the q6_K mat-vec pipeline with exactly 5 columns faults the GPU on Mali-G710/panvk
+               // (CS_BUS_FAULT, device lost; 4 and 6-8 columns and other types are fine), so use the tiled matmul
+               !(ctx->device->vendor_id == 0x13B5 && src0->type == GGML_TYPE_Q6_K && dst->ne[1] == 5 &&
+                 !(getenv("GGML_VK_Q6K_N5_WORKAROUND") && atoi(getenv("GGML_VK_Q6K_N5_WORKAROUND")) == 0))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
@@ -7872,7 +7903,10 @@ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx)
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src2 = dst->src[2];
-    return (src2->ne[1] <= 8) && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type));
+    // GGML_VK_MMV_ID_MAX_TOKENS (frontier-model experiment): use the mat-vec id kernel up to this many tokens
+    // (default 8). For MoE at small batches few tokens share an expert, so the tiled kernel wastes its columns.
+    static const int64_t max_tokens = getenv("GGML_VK_MMV_ID_MAX_TOKENS") ? atoll(getenv("GGML_VK_MMV_ID_MAX_TOKENS")) : 8;
+    return (src2->ne[1] <= max_tokens) && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type));
 }
 
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -15998,6 +16032,16 @@ static ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_ba
     ggml_backend_buffer_t ret = ggml_backend_buffer_init(ggml_backend_vk_device_get_buffer_type(dev), ggml_backend_vk_buffer_interface, bufctx, size);
 
     return ret;
+}
+
+ggml_backend_buffer_t ggml_backend_vk_buffer_from_dmabuf(size_t dev_num, int fd, size_t size) {
+    vk_device device = ggml_vk_get_device(dev_num);
+    vk_buffer buf = ggml_vk_buffer_from_dmabuf(device, fd, size);
+    if (!buf) {
+        return nullptr;
+    }
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(device, std::move(buf), device->name);
+    return ggml_backend_buffer_init(ggml_backend_vk_buffer_type(dev_num), ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
 static const struct ggml_backend_device_i ggml_backend_vk_device_i = {
