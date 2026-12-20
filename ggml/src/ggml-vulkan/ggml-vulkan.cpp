@@ -1345,6 +1345,26 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
+    // Mali (Valhall): with 16 rows split 4 ways, each thread holds 4 rows of the output
+    // accumulator. At head sizes above 128 that is far beyond the 64 registers a thread has:
+    // on G710 the hsk=512 shader spills 6184 values and a single prefill-sized dispatch runs
+    // past panthor's 5 s job timeout (device lost). One row per subgroup instead (row_split =
+    // block_rows, one subgroup per row) cuts the spills to 78 and runs ~10x faster. Kept to
+    // the old tuning if the new one doesn't fit in shared memory.
+    if (device->vendor_id == VK_VENDOR_ID_ARM && !result.disable_subgroups && result.block_rows > 1 &&
+        (hsk > 128 || hsv > 128)) {
+        vk_fa_tuning_params mali = result;
+        mali.block_rows     = std::min(result.block_rows, 8u);
+        mali.row_split      = mali.block_rows;
+        mali.workgroup_size = std::min(mali.row_split * mali.subgroup_size,
+                                       device->properties.limits.maxComputeWorkGroupInvocations);
+        if (mali.workgroup_size == mali.row_split * mali.subgroup_size &&
+            mali.workgroup_size <= mali.block_cols * mali.d_split * mali.row_split &&
+            ggml_vk_flash_attn_scalar_shmem_support(device, mali, hsk, hsv, f32acc, k_type, v_type)) {
+            result = mali;
+        }
+    }
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
