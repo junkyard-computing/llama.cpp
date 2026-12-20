@@ -112,7 +112,7 @@ void topk(const uint row) {
         uint total = 0;
         uint limit = min(p.k, p.ncols_input - gl_WorkGroupID.x * BLOCK_SIZE);
 
-        while (mask != 0) {
+        [[dont_unroll]] while (mask != 0) {
             barrier();
             // Initialize bucket counts to zero.
             if (tid < SUBGROUP_SIZE) {
@@ -185,10 +185,8 @@ void topk(const uint row) {
             barrier();
 
             uint out_idx = 0;
-            [[unroll]] for (int i = 0; i < BLOCK_SIZE / SUBGROUP_SIZE; ++i) {
-                if (i < tid / SUBGROUP_SIZE) {
-                    out_idx += offset_partials[i];
-                }
+            [[dont_unroll]] for (int i = 0; i < tid / SUBGROUP_SIZE; ++i) {
+                out_idx += offset_partials[i];
             }
 
             uint bit_count_ex = subgroupBallotExclusiveBitCount(b);
@@ -212,11 +210,11 @@ void topk(const uint row) {
             uint out_idx = 0;
             uint eq_min_base = 0;
             uint eq_min_idx = 0;
-            [[unroll]] for (int i = 0; i < BLOCK_SIZE / SUBGROUP_SIZE; ++i) {
-                if (i < tid / SUBGROUP_SIZE) {
-                    out_idx += offset_partials[i];
-                    eq_min_idx += eq_min_partials[i];
-                }
+            [[dont_unroll]] for (int i = 0; i < tid / SUBGROUP_SIZE; ++i) {
+                out_idx += offset_partials[i];
+                eq_min_idx += eq_min_partials[i];
+            }
+            [[dont_unroll]] for (int i = 0; i < BLOCK_SIZE / SUBGROUP_SIZE; ++i) {
                 eq_min_base += offset_partials[i];
             }
             // range_min values are stored at the end
