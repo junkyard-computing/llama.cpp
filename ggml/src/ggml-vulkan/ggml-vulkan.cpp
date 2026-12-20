@@ -13712,14 +13712,40 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
+// Whether top-k with this k goes to radix-select rather than the tournament.
+//
+// Each tournament pass cuts every block of BLOCK_SIZE values down to k, so a row
+// of n values takes about log(n/k)/log(BLOCK_SIZE/k) dependent passes. That is
+// only a handful while BLOCK_SIZE >= 2k, but it diverges as k approaches
+// BLOCK_SIZE: with maxComputeWorkGroupInvocations = 1024 (Mali G710) and
+// k = 1023 each pass removes one value per block, and a 8203-column row takes
+// 2656 dispatches, all recorded into the same submit. On panthor that one job
+// runs past the 5 s job timeout and the device is lost. So the tournament is
+// used only where a block at least twice k exists, and radix-select (one pass)
+// takes the rest. Without radix-select (devices under 256 invocations), the
+// tournament still runs wherever it fits at all, as before.
+static bool ggml_vk_topk_use_radix(const vk_device & device, uint32_t k) {
+    const uint32_t fit_pipeline = std::max((uint32_t) log2f(float(k)) + 1, device->subgroup_size_log2);
+    const bool fits = fit_pipeline < num_topk_pipelines && device->pipeline_topk_f32[fit_pipeline] != nullptr;
+    if (!fits) {
+        return true;
+    }
+    uint32_t fast_pipeline = 0;
+    while ((1u << fast_pipeline) < 2 * k) {
+        fast_pipeline++;
+    }
+    fast_pipeline = std::max(fast_pipeline, device->subgroup_size_log2);
+    const bool fast = fast_pipeline < num_topk_pipelines && device->pipeline_topk_f32[fast_pipeline] != nullptr;
+    return !fast && device->pipeline_topk_radix_f32 != nullptr;
+}
+
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // tournament path is faster where it reduces quickly; radix-select otherwise
+    if (ggml_vk_topk_use_radix(ctx->device, k)) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -16469,8 +16495,7 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
     }
 
     // only worth it in the radix regime; small k uses the faster tournament unfused
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(width)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline < num_topk_pipelines && ctx->device->pipeline_topk_f32[k_min_pipeline]) {
+    if (!ggml_vk_topk_use_radix(ctx->device, width)) {
         return false;
     }
     return true;
@@ -18377,9 +18402,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 // large k falls back to radix-select
-                const uint32_t min_pipeline =
-                    std::max((uint32_t) log2f(float(op->ne[0])) + 1, device->subgroup_size_log2);
-                if (min_pipeline < num_topk_pipelines && device->pipeline_topk_f32[min_pipeline]) {
+                if (!ggml_vk_topk_use_radix(device, op->ne[0])) {
                     return true;
                 }
                 return device->pipeline_topk_radix_f32 != nullptr;
